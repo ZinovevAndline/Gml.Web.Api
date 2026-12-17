@@ -369,6 +369,65 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
         finally { stripe.Release(); }
     }
 
+    private static readonly HttpClient EconomyClient = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+    }) { Timeout = TimeSpan.FromSeconds(7), MaxResponseContentBufferSize = 1024 * 1024 };
+
+    public static async Task<IResult> PlayerEconomy(
+        HttpContext context, IGmlManager manager, IAccessTokenService tokens)
+    {
+        context.Response.Headers.CacheControl = "private, no-store";
+        var user = await GetCurrentLauncherUser(context, manager, tokens);
+        if (user is null || user.IsBanned || !Guid.TryParse(user.Uuid, out var uuid) || uuid == Guid.Empty)
+            return Results.Unauthorized();
+        var hash = HashToken(context.Request.Headers.Authorization.ToString()["Bearer ".Length..].Trim());
+        if (user.LauncherAuthSessions?.Any(s => s.RevokedAtUtc is null && s.ExpiresAtUtc > DateTime.UtcNow
+            && string.Equals(s.TokenHash, hash, StringComparison.OrdinalIgnoreCase)) != true)
+            return Results.Unauthorized();
+
+        var secret = Environment.GetEnvironmentVariable("ANDLINE_GML_SESSION_SECRET");
+        if (string.IsNullOrEmpty(secret) || secret.Length < 32 ||
+            await manager.Integrations.GetAuthType() != AuthType.Andline)
+            return Results.StatusCode(503);
+        var configured = await manager.Integrations.GetActiveAuthService();
+        if (!AndlineAuthUrl.TryNormalize(configured?.Endpoint, out var origin))
+            return Results.StatusCode(503);
+
+        const string path = "/api/gml/economy";
+        var body = JsonConvert.SerializeObject(new { uuid = uuid.ToString("D") });
+        var time = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var nonce = Guid.NewGuid().ToString("N");
+        var signed = string.Join("\n", "v1", time, nonce, path, body);
+        var signature = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(signed));
+        using var request = new HttpRequestMessage(HttpMethod.Post, origin + path)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+        request.Headers.Add("X-Andline-Timestamp", time);
+        request.Headers.Add("X-Andline-Nonce", nonce);
+        request.Headers.Add("X-Andline-Signature", Convert.ToHexStringLower(signature));
+        request.Headers.Add("Accept", "application/json");
+        try
+        {
+            using var response = await EconomyClient.SendAsync(request, context.RequestAborted);
+            if (response.StatusCode == HttpStatusCode.Forbidden) return Results.Unauthorized();
+            if (response.StatusCode != HttpStatusCode.OK) return Results.StatusCode(502);
+            using var document = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(context.RequestAborted));
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
+                !data.TryGetProperty("uuid", out var id) || id.ValueKind != JsonValueKind.String ||
+                !id.TryGetGuid(out var owner) || owner != uuid) return Results.StatusCode(502);
+            return Results.Json(new { status = "OK", statusCode = 200, data = data.Clone() });
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+        {
+            return Results.StatusCode(502);
+        }
+    }
+
     private static string HashToken(string token) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 

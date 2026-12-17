@@ -159,6 +159,8 @@ public static class EndpointsExtensions
             .Produces<ResponseMessage<AuthTokensDto>>()
             .Produces<ResponseMessage>((int)HttpStatusCode.Unauthorized);
 
+        app.MapGet("/api/v1/users/me", AuthIntegrationHandler.PlayerEconomy).WithTags("Users");
+
         app.MapGet("/api/v1/users/info/{userName}", AuthHandler.UserInfo)
             .WithOpenApi(generatedOperation =>
             {
