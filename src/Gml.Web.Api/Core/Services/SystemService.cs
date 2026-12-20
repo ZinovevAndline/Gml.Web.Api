@@ -1,153 +1,92 @@
 using System.Security.Cryptography;
 using System.Text;
 
-// namespace Gml.Web.Api.Core.Services
-// {
-//     public class SystemService : ISystemService
-//     {
-//         private static readonly string _publicKeyPath = Path.Combine(AppContext.BaseDirectory, "public.pem");
-//         private static readonly string _privateKeyPath = Path.Combine(AppContext.BaseDirectory, "private.pem");
-//
-//         public async Task<string> GetPublicKey()
-//         {
-//             return await ReadKeyFile(_publicKeyPath);
-//         }
-//
-//         public async Task<string> GetPrivateKey()
-//         {
-//             return await ReadKeyFile(_privateKeyPath);
-//         }
-//
-//         public async Task<string> GetSignature(string data)
-//         {
-//             var privateKey = await GetPrivateKey();
-//             var rsa = RSA.Create();
-//             rsa.ImportFromPem(privateKey.ToCharArray());
-//
-//             var inputBytes = Encoding.UTF8.GetBytes(data);
-//             var signatureBytes = rsa.SignData(inputBytes, HashAlgorithmName.SHA1, RSASignaturePadding.Pkcs1);
-//
-//             return Convert.ToBase64String(signatureBytes);
-//         }
-//
-//         public async Task<string> GetBase64FromImageFile(MemoryStream ms)
-//         {
-//             var fileBytes = ms.ToArray();
-//             var base64 = Convert.ToBase64String(fileBytes);
-//
-//             return base64;
-//         }
-//
-//         private async Task<string> ReadKeyFile(string path)
-//         {
-//             if (!File.Exists(path)) GenerateKeyPair();
-//
-//             using var reader = new StreamReader(path);
-//             return await reader.ReadToEndAsync();
-//         }
-//
-//         private void GenerateKeyPair(int keySize = 4096)
-//         {
-//             var randomGenerator = new CryptoApiRandomGenerator();
-//             var secureRandom = new SecureRandom(randomGenerator);
-//             var keyPairGen = new RsaKeyPairGenerator();
-//             keyPairGen.Init(new KeyGenerationParameters(secureRandom, keySize));
-//             var keyPair = keyPairGen.GenerateKeyPair();
-//
-//             ExportKeyPair(_privateKeyPath, _publicKeyPath, keyPair);
-//         }
-//
-//         private static void ExportKeyPair(string privateKeyFile, string publicKeyFile, AsymmetricCipherKeyPair keyPair)
-//         {
-//             using (var textWriter = new StreamWriter(privateKeyFile))
-//             {
-//                 var pemWriter = new PemWriter(textWriter);
-//                 // Export private key in PKCS#8 format
-//                 pemWriter.WriteObject(keyPair.Private);
-//             }
-//
-//             using (var textWriter = new StreamWriter(publicKeyFile))
-//             {
-//                 var pemWriter = new PemWriter(textWriter);
-//                 // Export public key in X.509 SPKI format
-//                 pemWriter.WriteObject(keyPair.Public);
-//             }
-//         }
-//     }
-// }
-
-using System.Diagnostics;
-
 namespace Gml.Web.Api.Core.Services;
 
 public class SystemService : ISystemService
 {
-    private static readonly string publicKeyPath = "public.key";
-    private static readonly string privateKeyPath = "private.key";
+    private static readonly SemaphoreSlim KeyLock = new(1, 1);
+    private readonly string _privateKey;
+    private readonly string[] _legacyKeys;
+
+    public SystemService() : this(Directory.GetCurrentDirectory(), "/home/container") { }
+
+    internal SystemService(string workingDirectory, string container)
+    {
+        var local = Path.Combine(workingDirectory, "private.key");
+        if (workingDirectory == Path.Combine(container, "gml", "api"))
+        {
+            // The updater replaces the whole api directory on each release.
+            _privateKey = Path.Combine(container, "data", "authlib-keys", "private.key");
+            _legacyKeys = [local, Path.Combine(container, "data", ".gml-backend-updater", "previous-api", "private.key")];
+        }
+        else
+        {
+            _privateKey = local;
+            _legacyKeys = [];
+        }
+    }
 
     public async Task<string> GetPublicKey()
     {
-        return await ReadKeyFile(publicKeyPath);
+        using var rsa = RSA.Create();
+        rsa.ImportFromPem(await GetPrivateKey());
+        return rsa.ExportSubjectPublicKeyInfoPem();
     }
 
     public async Task<string> GetPrivateKey()
     {
-        return await ReadKeyFile(privateKeyPath);
+        if (File.Exists(_privateKey))
+            return await File.ReadAllTextAsync(_privateKey);
+
+        await KeyLock.WaitAsync();
+        try
+        {
+            if (File.Exists(_privateKey))
+                return await File.ReadAllTextAsync(_privateKey);
+
+            var previous = _legacyKeys.FirstOrDefault(File.Exists);
+            using var rsa = RSA.Create(4096);
+            if (previous != null)
+                rsa.ImportFromPem(await File.ReadAllTextAsync(previous));
+
+            var pem = rsa.ExportPkcs8PrivateKeyPem();
+            Directory.CreateDirectory(Path.GetDirectoryName(_privateKey)!);
+            var temp = _privateKey + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+                if (!OperatingSystem.IsWindows())
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                await using (var stream = new FileStream(temp, options))
+                    await stream.WriteAsync(Encoding.UTF8.GetBytes(pem));
+                File.Move(temp, _privateKey);
+                return pem;
+            }
+            finally
+            {
+                File.Delete(temp);
+            }
+        }
+        finally
+        {
+            KeyLock.Release();
+        }
     }
 
     public async Task<string> GetSignature(string data)
     {
-        var privateKey = await GetPrivateKey();
-
-        var csp = new RSACryptoServiceProvider(4096);
-        csp.ImportFromPem(privateKey);
-
-        var inputBytes = Encoding.UTF8.GetBytes(data);
-        var signatureBytes = csp.SignData(inputBytes, "SHA1");
-
-        return Convert.ToBase64String(signatureBytes);
+        using var rsa = RSA.Create();
+        rsa.ImportFromPem(await GetPrivateKey());
+        // Authlib property signatures use the SHA1withRSA wire format.
+        var signature = rsa.SignData(Encoding.UTF8.GetBytes(data), HashAlgorithmName.SHA1, RSASignaturePadding.Pkcs1);
+        return Convert.ToBase64String(signature);
     }
 
     public async Task<string> GetBase64FromImageFile(IFormFile file)
     {
         using var ms = new MemoryStream();
         await file.CopyToAsync(ms);
-        var fileBytes = ms.ToArray();
-        var base64 = Convert.ToBase64String(fileBytes);
-
-        return base64;
-    }
-
-    private async Task<string> ReadKeyFile(string path)
-    {
-        if (!File.Exists(path)) GenerateKeyPair();
-
-        using var reader = new StreamReader(path);
-
-        return await reader.ReadToEndAsync();
-    }
-
-    private void GenerateKeyPair()
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = "openssl",
-            Arguments = $"genrsa -out {privateKeyPath} 4096",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = new FileInfo(privateKeyPath).Directory!.FullName
-        };
-
-        var process = new Process { StartInfo = startInfo };
-        process.Start();
-        process.WaitForExit();
-
-        startInfo.Arguments = $"rsa -in {privateKeyPath} -out {publicKeyPath} -pubout";
-
-        var processSecondCommand = new Process { StartInfo = startInfo }; // Create new Process instance
-        processSecondCommand.Start();
-        processSecondCommand.WaitForExit();
+        return Convert.ToBase64String(ms.ToArray());
     }
 }
