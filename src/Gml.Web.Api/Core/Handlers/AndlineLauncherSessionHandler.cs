@@ -38,7 +38,7 @@ public static class AndlineLauncherSessionHandler
     {
         context.Response.Headers.CacheControl = "private, no-store";
         if (action is not ("list" or "revoke" or "revoke-all" or "browser-inspect" or "browser-approve"
-            or "redeem-launch" or "redeem-overlay" or "keep-only"))
+            or "redeem-launch" or "redeem-overlay" or "keep-only" or "check-device"))
             return Results.NotFound();
 
         var secret = Environment.GetEnvironmentVariable("ANDLINE_GML_SESSION_SECRET");
@@ -121,10 +121,23 @@ public static class AndlineLauncherSessionHandler
         await stripe.WaitAsync(context.RequestAborted);
         try
         {
-            if (action is "redeem-launch" or "redeem-overlay" or "keep-only")
+            if (action is "redeem-launch" or "redeem-overlay" or "keep-only" or "check-device")
             {
                 if (await manager.Integrations.GetAuthType() != AuthType.Andline)
                     return Results.StatusCode(409);
+                if (action == "check-device")
+                {
+                    if (string.IsNullOrWhiteSpace(input.Username) || !AndlineDeviceProofs.IsHex(input.SessionId, 32))
+                        return Results.BadRequest();
+
+                    // Login is the storage key. Do not enumerate other users or return device history on a pulse.
+                    var row = await manager.Storage.GetUserAsync<AuthUser>(input.Username,
+                        new JsonSerializerOptions { Converters = { new Gml.Models.Converters.SessionConverter() } });
+                    var active = row != null && string.Equals(row.Name, input.Username, StringComparison.Ordinal)
+                        && Guid.TryParse(row.Uuid, out var owner) && owner == playerUuid
+                        && AndlineDeviceProofs.Active([row], input.SessionId, null) != null;
+                    return Results.Ok(new { ok = true, active });
+                }
                 if (action == "keep-only")
                     return await KeepOnly(manager, hub, playerUuid, input.SessionId);
                 var purpose = action == "redeem-launch"

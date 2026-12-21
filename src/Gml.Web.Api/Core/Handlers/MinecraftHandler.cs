@@ -77,42 +77,50 @@ public class MinecraftHandler : IMinecraftHandler
         string? ip)
     {
         context.Response.Headers.CacheControl = "private, no-store";
-        if (string.IsNullOrWhiteSpace(userName) || string.IsNullOrWhiteSpace(serverId))
-            return Results.NoContent();
-
-        // Select the pending handshake, including historical case-variant rows.
-        // Re-read by login under the UUID lock before consuming anything.
-        var candidates = (await gmlManager.Users.GetUsers()).OfType<AuthUser>()
-            .Where(row => string.Equals(row.Name, userName, StringComparison.OrdinalIgnoreCase)
-                && UserProcedures.PendingDevice(row, serverId) != null)
-            .Take(2).ToArray();
-        if (candidates.Length != 1 || !Guid.TryParse(candidates[0].Uuid, out var uuid) || uuid == Guid.Empty)
-            return Results.NoContent();
-
-        AuthUser? user;
+        GmlCore.Interfaces.User.IUser? user;
         string? launch = null;
-        var stripe = AuthIntegrationHandler.SessionLockForUuid(uuid);
-        await stripe.WaitAsync(context.RequestAborted);
-        try
+        if (await gmlManager.Integrations.GetAuthType() != AuthType.Andline)
         {
-            user = await gmlManager.Storage.GetUserAsync<AuthUser>(candidates[0].Name,
-                new System.Text.Json.JsonSerializerOptions { Converters = { new SessionConverter() } });
-            if (user == null || user.IsBanned || !Guid.TryParse(user.Uuid, out var current) || current != uuid
-                || !string.Equals(user.Name, userName, StringComparison.OrdinalIgnoreCase))
+            user = await gmlManager.Users.GetUserByName(userName);
+            if (user is null || string.IsNullOrEmpty(userName) || user.IsBanned ||
+                !await gmlManager.Users.CanJoinToServer(user, serverId))
+                return Results.NoContent();
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(userName) || string.IsNullOrWhiteSpace(serverId))
                 return Results.NoContent();
 
-            var device = UserProcedures.PendingDevice(user, serverId);
-            if (device == null || AndlineDeviceProofs.Active([user], null, device.TokenHash) != device
-                || !await gmlManager.Users.CanJoinToServer(user, serverId))
+            // Select the pending handshake, including historical case-variant rows.
+            // Re-read by login under the UUID lock before consuming anything.
+            var candidates = (await gmlManager.Users.GetUsers()).OfType<AuthUser>()
+                .Where(row => string.Equals(row.Name, userName, StringComparison.OrdinalIgnoreCase)
+                    && UserProcedures.PendingDevice(row, serverId) != null)
+                .Take(2).ToArray();
+            if (candidates.Length != 1 || !Guid.TryParse(candidates[0].Uuid, out var uuid) || uuid == Guid.Empty)
                 return Results.NoContent();
 
-            if (await gmlManager.Integrations.GetAuthType() == AuthType.Andline)
+            var stripe = AuthIntegrationHandler.SessionLockForUuid(uuid);
+            await stripe.WaitAsync(context.RequestAborted);
+            try
             {
+                var deviceUser = await gmlManager.Storage.GetUserAsync<AuthUser>(candidates[0].Name,
+                    new System.Text.Json.JsonSerializerOptions { Converters = { new SessionConverter() } });
+                user = deviceUser;
+                if (deviceUser == null || user.IsBanned || !Guid.TryParse(user.Uuid, out var current) || current != uuid
+                    || !string.Equals(user.Name, userName, StringComparison.OrdinalIgnoreCase))
+                    return Results.NoContent();
+
+                var device = UserProcedures.PendingDevice(user, serverId);
+                if (device == null || AndlineDeviceProofs.Active([user], null, device.TokenHash) != device
+                    || !await gmlManager.Users.CanJoinToServer(user, serverId))
+                    return Results.NoContent();
+
                 launch = AndlineDeviceProofs.Issue(cache, uuid, AndlineDeviceProofs.Purpose.Launch, device);
                 if (launch == null) return Results.NoContent();
             }
+            finally { stripe.Release(); }
         }
-        finally { stripe.Release(); }
 
         var profile = new Profile
         {

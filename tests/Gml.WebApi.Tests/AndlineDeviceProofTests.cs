@@ -280,4 +280,29 @@ public class AndlineDeviceProofTests
         Assert.That(Json(await Signed("redeem-launch", new { uuid = _uuid, code = first }))
             .GetProperty("session_id").GetString(), Is.EqualTo(_id));
     }
+
+    [Test]
+    public async Task DeviceCheckIsSignedAndBoundToOneLoginAndUuid()
+    {
+        var request = new { uuid = _uuid, username = "Alex", sessionId = _id };
+        Assert.That(Status(await Signed("check-device", request, false)), Is.EqualTo(401));
+        var result = Json(await Signed("check-device", request));
+        Assert.That(result.EnumerateObject().Select(p => p.Name), Is.EquivalentTo(new[] { "ok", "active" }));
+        Assert.That(result.GetProperty("active").GetBoolean(), Is.True);
+        Assert.That(Json(await Signed("check-device", new { uuid = Guid.NewGuid(), username = "Alex", sessionId = _id }))
+            .GetProperty("active").GetBoolean(), Is.False);
+        Assert.That(Json(await Signed("check-device", new { uuid = _uuid, username = "alex", sessionId = _id }))
+            .GetProperty("active").GetBoolean(), Is.False);
+        Assert.That(Status(await Signed("revoke", request)), Is.EqualTo(200));
+        Assert.That(Json(await Signed("check-device", request)).GetProperty("active").GetBoolean(), Is.False);
+    }
+
+    [Test]
+    public async Task OtherProvidersKeepVanillaProfile()
+    {
+        await _manager.Storage.SetAsync(StorageConstants.AuthType, AuthType.Any);
+        Assert.That(Status(await Join(_current)), Is.EqualTo(204));
+        var properties = Json(await HasJoined()).GetProperty("properties").EnumerateArray();
+        Assert.That(properties.Select(p => p.GetProperty("name").GetString()), Is.EqualTo(new[] { "textures" }));
+    }
 }
