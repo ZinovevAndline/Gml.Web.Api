@@ -150,7 +150,7 @@ public class MinecraftHandler : IMinecraftHandler
                         Metadata = user.IsSlim ? new SkinMetadata { Model = "slim" } : null
                     }
                     : null,
-                Cape = !string.IsNullOrEmpty(user.TextureCloakGuid)
+                Cape = await PlayerTextures.CapeAsync(gmlManager.Users, user, cache) is not null
                     ? new SkinCape
                     {
                         Url = string.Concat(address, $"/api/v1/integrations/texture/capes/{user.TextureCloakGuid}")
@@ -158,23 +158,6 @@ public class MinecraftHandler : IMinecraftHandler
                     : null
             }
         };
-
-        if (!string.IsNullOrEmpty(user.TextureSkinGuid))
-        {
-            texture.Textures.Skin = new SkinCape
-            {
-                Url = string.Concat(address, $"/api/v1/integrations/texture/skins/{user.TextureSkinGuid}"),
-                Metadata = user.IsSlim ? new SkinMetadata { Model = "slim" } : null
-            };
-        }
-
-        if (!string.IsNullOrEmpty(user.TextureCloakGuid))
-        {
-            texture.Textures.Cape = new SkinCape
-            {
-                Url = string.Concat(address, $"/api/v1/integrations/texture/capes/{user.TextureCloakGuid}")
-            };
-        }
 
         Debug.WriteLine(string.Join(Environment.NewLine, texture.Textures.Skin?.Url, texture.Textures.Cape?.Url));
 
@@ -229,7 +212,7 @@ public class MinecraftHandler : IMinecraftHandler
     }
 
     public static async Task<IResult> GetProfile(HttpContext context, IGmlManager gmlManager,
-        ISystemService systemService, string uuid,
+        ISystemService systemService, IMemoryCache cache, string uuid,
         bool unsigned = false)
     {
         var guid = Guid.Parse(uuid);
@@ -269,7 +252,7 @@ public class MinecraftHandler : IMinecraftHandler
                         Metadata = user.IsSlim ? new SkinMetadata { Model = "slim" } : null
                     }
                     : null,
-                Cape = !string.IsNullOrEmpty(user.TextureCloakGuid)
+                Cape = await PlayerTextures.CapeAsync(gmlManager.Users, user, cache) is not null
                     ? new SkinCape
                     {
                         Url = string.Concat(address, $"/api/v1/integrations/texture/capes/{user.TextureCloakGuid}")

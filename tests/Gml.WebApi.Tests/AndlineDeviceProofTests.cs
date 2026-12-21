@@ -24,12 +24,14 @@ namespace Gml.WebApi.Tests;
 [NonParallelizable]
 public class AndlineDeviceProofTests
 {
-    private sealed class NoTextures : ITextureProvider
+    private sealed class TestTextures(byte[]? skin = null, byte[]? cape = null) : ITextureProvider
     {
         public Task<string> SetSkin(IUser user, string url) => Task.FromResult("");
         public Task<string> SetCloak(IUser user, string url) => Task.FromResult("");
-        public Task<Stream> GetSkinStream(string? url) => throw new NotSupportedException();
-        public Task<Stream> GetCloakStream(string? url) => throw new NotSupportedException();
+        public Task<Stream> GetSkinStream(string? url) =>
+            Task.FromResult<Stream>(new MemoryStream(skin ?? throw new NotSupportedException()));
+        public Task<Stream> GetCloakStream(string? url) =>
+            Task.FromResult<Stream>(new MemoryStream(cape ?? throw new NotSupportedException()));
         public Task<Stream> GetHeadByNameStream(string? name) => throw new NotSupportedException();
     }
 
@@ -67,7 +69,7 @@ public class AndlineDeviceProofTests
         {
             TextureServiceEndpoint = "http://localhost/"
         });
-        _manager.Integrations.TextureProvider = new NoTextures();
+        _manager.Integrations.TextureProvider = new TestTextures();
         _tokens = new AccessTokenService(new ServerSettings { SecurityKey = key });
         _signer = new SystemService(_root.FullName, _root.FullName);
         await _manager.Storage.SetAsync(StorageConstants.AuthType, AuthType.Andline);
@@ -295,6 +297,41 @@ public class AndlineDeviceProofTests
             .GetProperty("active").GetBoolean(), Is.False);
         Assert.That(Status(await Signed("revoke", request)), Is.EqualTo(200));
         Assert.That(Json(await Signed("check-device", request)).GetProperty("active").GetBoolean(), Is.False);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task InvalidCapeDoesNotInvalidateSkinOrAppearInSignedProfile(bool validCape)
+    {
+        var png = await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "skin.png"));
+        var offlinePage = Encoding.UTF8.GetBytes("<!doctype html><title>Сайт временно закрыт</title>");
+        _manager.Integrations.TextureProvider = new TestTextures(png, validCape ? png : offlinePage);
+        var user = (AuthUser)(await _manager.Users.GetUserByName("Alex"))!;
+        user.TextureSkinGuid = Guid.NewGuid().ToString();
+        user.TextureCloakGuid = Guid.NewGuid().ToString();
+        user.TextureSkinUrl = "https://textures.example/skin";
+        user.TextureCloakUrl = "https://textures.example/cape";
+        await _manager.Users.UpdateUser(user);
+
+        void CheckTextures(IResult response)
+        {
+            var property = Json(response).GetProperty("properties").EnumerateArray()
+                .Single(x => x.GetProperty("name").GetString() == "textures");
+            using var json = JsonDocument.Parse(property.GetProperty("value").GetBytesFromBase64());
+            var textures = json.RootElement.GetProperty("textures");
+            Assert.That(textures.GetProperty("SKIN").GetProperty("url").GetString(), Does.EndWith(user.TextureSkinGuid));
+            Assert.That(textures.TryGetProperty("CAPE", out _), Is.EqualTo(validCape));
+        }
+
+        Assert.That(Status(await Join(_current)), Is.EqualTo(204));
+        CheckTextures(await HasJoined());
+        CheckTextures(await MinecraftHandler.GetProfile(new DefaultHttpContext(), _manager, _signer,
+            _cache, _uuid.ToString("N")));
+        var cape = await TextureIntegrationHandler.GetUserCloak(_manager, _cache, user.TextureCloakGuid);
+        if (validCape) Assert.That(((IFileHttpResult)cape).ContentType, Is.EqualTo("image/png"));
+        else Assert.That(Status(cape), Is.EqualTo(404));
+        var skin = await TextureIntegrationHandler.GetUserSkin(_manager, user.TextureSkinGuid);
+        Assert.That(((IFileHttpResult)skin).ContentType, Is.EqualTo("image/png"));
     }
 
     [Test]

@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.Extensions.Caching.Memory;
 using FluentValidation;
 using Gml.Dto.Messages;
 using Gml.Dto.Texture;
@@ -153,10 +154,11 @@ public class TextureIntegrationHandler : ITextureIntegrationHandler
             return Results.NotFound();
         }
 
-        return Results.File(await gmlManager.Users.GetSkin(user));
+        var png = await PlayerTextures.ReadAsync(() => gmlManager.Users.GetSkin(user));
+        return png is null ? Results.NotFound() : Results.File(png, "image/png");
     }
 
-    public static async Task<IResult> GetUserCloak(IGmlManager gmlManager, string textureGuid)
+    public static async Task<IResult> GetUserCloak(IGmlManager gmlManager, IMemoryCache cache, string textureGuid)
     {
         var user = await gmlManager.Users.GetUserByCloakGuid(textureGuid);
 
@@ -165,7 +167,8 @@ public class TextureIntegrationHandler : ITextureIntegrationHandler
             return Results.NotFound();
         }
 
-        return Results.File(await gmlManager.Users.GetCloak(user));
+        var png = await PlayerTextures.CapeAsync(gmlManager.Users, user, cache);
+        return png is null ? Results.NotFound() : Results.File(png, "image/png");
     }
 
     public static async Task<IResult> GetUserHead(IGmlManager gmlManager, string userUuid)
