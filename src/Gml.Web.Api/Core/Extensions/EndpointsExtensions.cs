@@ -463,6 +463,11 @@ public static class EndpointsExtensions
             .Produces<ResponseMessage>((int)HttpStatusCode.BadRequest);
 
 
+        app.MapPost("/api/v1/integrations/authlib/minecraft/minecraftservices/player/certificates",
+                PlayerCertificates.Issue)
+            .WithTags("Integration/Minecraft/AuthLib")
+            .Produces(StatusCodes.Status401Unauthorized);
+
         app.MapPost("/api/v1/integrations/authlib/minecraft/sessionserver/session/minecraft/join",
                 MinecraftHandler.Join)
             .WithOpenApi(generatedOperation =>

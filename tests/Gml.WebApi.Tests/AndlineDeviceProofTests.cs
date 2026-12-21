@@ -136,6 +136,60 @@ public class AndlineDeviceProofTests
         return AndlineDeviceProofs.Overlay(context, _manager, _tokens, _cache);
     }
 
+    [Test]
+    public async Task ChatCertificateIsSignedForTheActiveLauncherIdentityOnly()
+    {
+        var request = new DefaultHttpContext();
+        request.Request.Host = new HostString("example.org");
+        request.Request.Scheme = "https";
+        var config = Microsoft.Extensions.Options.Options.Create(new ServerSettings());
+        await _manager.Storage.SetAsync(StorageConstants.SkinUrl, "https://example.org/skin");
+        await _manager.Storage.SetAsync(StorageConstants.CloakUrl, "https://example.org/cape");
+        var metadata = Json(await MinecraftHandler.GetMetaData(request, _signer, _manager, config));
+        Assert.That(metadata.GetProperty("meta").GetProperty("feature.enable_profile_key").GetBoolean(), Is.True);
+        Task<IResult> Certificate(string token)
+        {
+            request.Request.Headers.Authorization = "Bearer " + token;
+            return PlayerCertificates.Issue(request, _manager, _tokens, _signer, _cache);
+        }
+
+        Assert.That(Status(await Certificate("invalid")), Is.EqualTo(401));
+        Assert.That(Status(await Keep(_id)), Is.EqualTo(200));
+        Assert.That(Status(await Certificate(_other)), Is.EqualTo(401));
+        var cert = Json(await Certificate(_current));
+        Assert.That(request.Response.Headers.CacheControl.ToString(), Does.Contain("no-store"));
+        Assert.That(Status(await Certificate(_current)), Is.EqualTo(429));
+        var keys = cert.GetProperty("keyPair");
+        static byte[] Key(JsonElement field) => Convert.FromBase64String(string.Concat(
+            field.GetString()!.Split('\n').Where(line => !line.StartsWith("-----"))));
+        var publicKey = Key(keys.GetProperty("publicKey"));
+        using var player = RSA.Create();
+        player.ImportPkcs8PrivateKey(Key(keys.GetProperty("privateKey")), out _);
+        Assert.That(player.ExportSubjectPublicKeyInfo(), Is.EqualTo(publicKey));
+
+        var expiry = cert.GetProperty("expiresAt").GetDateTimeOffset();
+        Assert.That(expiry, Is.GreaterThan(DateTimeOffset.UtcNow).And.LessThanOrEqualTo(DateTimeOffset.UtcNow.AddHours(1)));
+        Assert.That(cert.GetProperty("refreshedAfter").GetDateTimeOffset(), Is.LessThan(expiry));
+        using var issuer = RSA.Create();
+        issuer.ImportFromPem(metadata.GetProperty("signaturePublickey").GetString());
+        var legacy = expiry.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture)
+                     + keys.GetProperty("publicKey").GetString();
+        Assert.That(issuer.VerifyData(Encoding.ASCII.GetBytes(legacy),
+            cert.GetProperty("publicKeySignature").GetBytesFromBase64(),
+            HashAlgorithmName.SHA1, RSASignaturePadding.Pkcs1), Is.True);
+        var signature = cert.GetProperty("publicKeySignatureV2").GetBytesFromBase64();
+        var payload = Convert.FromHexString(_uuid.ToString("N") + expiry.ToUnixTimeMilliseconds().ToString("x16"))
+            .Concat(publicKey).ToArray();
+        bool Verify() => issuer.VerifyData(payload, signature, HashAlgorithmName.SHA1, RSASignaturePadding.Pkcs1);
+        Assert.That(Verify(), Is.True);
+        payload[0] ^= 1;
+        Assert.That(Verify(), Is.False);
+        payload[0] ^= 1;
+        payload[23] ^= 1;
+        Assert.That(Verify(), Is.False);
+        Assert.That(Status(await Join(_current)), Is.EqualTo(204));
+    }
+
     private Task<IResult> Join(string token, string hash = Hash) => MinecraftHandler.Join(_manager, new JoinRequest
         { AccessToken = token, SelectedProfile = _uuid.ToString("N"), ServerId = hash });
 

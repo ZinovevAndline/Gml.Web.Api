@@ -43,7 +43,14 @@ public class MinecraftHandler : IMinecraftHandler
             SignaturePublicKey = await systemService.GetPublicKey()
         };
 
-        return Results.Ok(metadataResponse);
+        if (await gmlManager.Integrations.GetAuthType() != AuthType.Andline)
+            return Results.Ok(metadataResponse);
+
+        // A literal dotted key switches authlib-injector from its dummy certificate to our API.
+        var metadata = System.Text.Json.JsonSerializer.SerializeToNode(metadataResponse,
+            System.Text.Json.JsonSerializerOptions.Web)!;
+        metadata["meta"]!["feature.enable_profile_key"] = true;
+        return Results.Ok(metadata);
     }
 
     private static async Task<string[]> GetEnvironmentAddress(IGmlManager gmlManager)
