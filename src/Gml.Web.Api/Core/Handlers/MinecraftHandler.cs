@@ -111,8 +111,8 @@ public class MinecraftHandler : IMinecraftHandler
                     || !string.Equals(user.Name, userName, StringComparison.OrdinalIgnoreCase))
                     return Results.NoContent();
 
-                var device = UserProcedures.PendingDevice(user, serverId);
-                if (device == null || AndlineDeviceProofs.Active([user], null, device.TokenHash) != device
+                var device = UserProcedures.PendingDevice(deviceUser, serverId);
+                if (device == null || AndlineDeviceProofs.Active([deviceUser], null, device.TokenHash) != device
                     || !await gmlManager.Users.CanJoinToServer(user, serverId))
                     return Results.NoContent();
 
