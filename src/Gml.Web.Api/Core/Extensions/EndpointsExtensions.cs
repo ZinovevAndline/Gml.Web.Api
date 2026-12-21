@@ -579,6 +579,10 @@ public static class EndpointsExtensions
             .Produces<ResponseMessage<PlayerReadDto>>()
             .Produces<ResponseMessage>((int)HttpStatusCode.BadRequest);
 
+        app.MapPost("/api/v1/andline/overlay", AndlineDeviceProofs.Overlay)
+            .WithTags("Integration/Auth")
+            .RequireAuthorization(policy => policy.RequireClaim("gml_session", "1"));
+
         // A separate authenticated server-to-server channel; never accessible
         // with launcher JWT or administrator browser credentials.
         app.MapPost("/api/v1/internal/andline/launcher-sessions/{action}",

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Gml.Models.User;
 using GmlCore.Interfaces;
+using GmlCore.Interfaces.Enums;
 using Gml.Web.Api.Core.Hubs;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Caching.Memory;
@@ -35,7 +36,9 @@ public static class AndlineLauncherSessionHandler
         IHubContext<LauncherHub> hub,
         string action)
     {
-        if (action is not ("list" or "revoke" or "revoke-all" or "browser-inspect" or "browser-approve"))
+        context.Response.Headers.CacheControl = "private, no-store";
+        if (action is not ("list" or "revoke" or "revoke-all" or "browser-inspect" or "browser-approve"
+            or "redeem-launch" or "redeem-overlay" or "keep-only"))
             return Results.NotFound();
 
         var secret = Environment.GetEnvironmentVariable("ANDLINE_GML_SESSION_SECRET");
@@ -118,6 +121,17 @@ public static class AndlineLauncherSessionHandler
         await stripe.WaitAsync(context.RequestAborted);
         try
         {
+            if (action is "redeem-launch" or "redeem-overlay" or "keep-only")
+            {
+                if (await manager.Integrations.GetAuthType() != AuthType.Andline)
+                    return Results.StatusCode(409);
+                if (action == "keep-only")
+                    return await KeepOnly(manager, hub, playerUuid, input.SessionId);
+                var purpose = action == "redeem-launch"
+                    ? AndlineDeviceProofs.Purpose.Launch : AndlineDeviceProofs.Purpose.Overlay;
+                return await AndlineDeviceProofs.Redeem(manager, cache, playerUuid, purpose, input.Code);
+            }
+
             if (action == "revoke-all")
                 BrowserLauncherAuthHandler.CancelPendingForUser(playerUuid);
             // Old GML data can contain multiple Login primary keys associated
@@ -215,16 +229,48 @@ public static class AndlineLauncherSessionHandler
             }
     
             if (!found) return Results.NotFound();
-            foreach (var hash in revokedHashes)
-            {
-                try { await hub.Clients.Group(LauncherHub.SessionGroup(hash)).SendAsync("SessionRevoked"); }
-                catch (Exception) { /* The persisted revoke wins; clients also verify JWT periodically. */ }
-            }
+            await AuthIntegrationHandler.NotifyRevokedAsync(hub, revokedHashes);
             return Results.Ok(new { ok = true });
         }
         finally
         {
             stripe?.Release();
         }
+    }
+
+    private static async Task<IResult> KeepOnly(IGmlManager manager, IHubContext<LauncherHub> hub,
+        Guid uuid, string? sessionId)
+    {
+        if (!AndlineDeviceProofs.IsHex(sessionId, 32)) return Results.BadRequest();
+        var revoked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var committed = await manager.Storage.TryUpdateUsersAsync(uuid, rows =>
+        {
+            var users = rows.Cast<AuthUser>().ToArray();
+            var current = AndlineDeviceProofs.Active(users, sessionId, null);
+            if (current == null || AndlineDeviceProofs.Active(users, null, current.TokenHash) != current)
+                return false;
+
+            var now = DateTime.UtcNow;
+            foreach (var user in users)
+            {
+                foreach (var entry in user.LauncherAuthSessions ?? [])
+                {
+                    if (entry == current || entry.RevokedAtUtc != null) continue;
+                    entry.RevokedAtUtc = now;
+                    entry.PendingServerId = null;
+                    entry.PendingUntilUtc = null;
+                    revoked.Add(entry.TokenHash);
+                }
+                user.PendingJoinTokenHash = null;
+                user.ServerExpiredDate = DateTime.MinValue;
+                user.ServerUuid = string.Empty;
+            }
+            return current.ExpiresAtUtc > DateTime.UtcNow;
+        });
+        if (!committed) return Results.NotFound();
+
+        BrowserLauncherAuthHandler.CancelPendingForUser(uuid);
+        await AuthIntegrationHandler.NotifyRevokedAsync(hub, revoked);
+        return Results.Ok(new { ok = true });
     }
 }

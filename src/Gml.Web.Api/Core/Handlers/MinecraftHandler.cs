@@ -1,6 +1,10 @@
 using System.Diagnostics;
 using System.Text;
+using Gml.Core.Helpers.User;
 using Gml.Dto.Minecraft.AuthLib;
+using Gml.Models.Converters;
+using Gml.Models.User;
+using Microsoft.Extensions.Caching.Memory;
 using Gml.Web.Api.Core.Options;
 using Gml.Web.Api.Core.Services;
 using GmlCore.Interfaces;
@@ -68,15 +72,47 @@ public class MinecraftHandler : IMinecraftHandler
     }
 
     public static async Task<IResult> HasJoined(HttpContext context, IGmlManager gmlManager,
-        ISystemService systemService, string userName,
+        ISystemService systemService, IMemoryCache cache, string userName,
         string serverId,
         string? ip)
     {
-        var user = await gmlManager.Users.GetUserByName(userName);
-
-        if (user is null || string.IsNullOrEmpty(userName) || user.IsBanned ||
-            !await gmlManager.Users.CanJoinToServer(user, serverId))
+        context.Response.Headers.CacheControl = "private, no-store";
+        if (string.IsNullOrWhiteSpace(userName) || string.IsNullOrWhiteSpace(serverId))
             return Results.NoContent();
+
+        // Select the pending handshake, including historical case-variant rows.
+        // Re-read by login under the UUID lock before consuming anything.
+        var candidates = (await gmlManager.Users.GetUsers()).OfType<AuthUser>()
+            .Where(row => string.Equals(row.Name, userName, StringComparison.OrdinalIgnoreCase)
+                && UserProcedures.PendingDevice(row, serverId) != null)
+            .Take(2).ToArray();
+        if (candidates.Length != 1 || !Guid.TryParse(candidates[0].Uuid, out var uuid) || uuid == Guid.Empty)
+            return Results.NoContent();
+
+        AuthUser? user;
+        string? launch = null;
+        var stripe = AuthIntegrationHandler.SessionLockForUuid(uuid);
+        await stripe.WaitAsync(context.RequestAborted);
+        try
+        {
+            user = await gmlManager.Storage.GetUserAsync<AuthUser>(candidates[0].Name,
+                new System.Text.Json.JsonSerializerOptions { Converters = { new SessionConverter() } });
+            if (user == null || user.IsBanned || !Guid.TryParse(user.Uuid, out var current) || current != uuid
+                || !string.Equals(user.Name, userName, StringComparison.OrdinalIgnoreCase))
+                return Results.NoContent();
+
+            var device = UserProcedures.PendingDevice(user, serverId);
+            if (device == null || AndlineDeviceProofs.Active([user], null, device.TokenHash) != device
+                || !await gmlManager.Users.CanJoinToServer(user, serverId))
+                return Results.NoContent();
+
+            if (await gmlManager.Integrations.GetAuthType() == AuthType.Andline)
+            {
+                launch = AndlineDeviceProofs.Issue(cache, uuid, AndlineDeviceProofs.Purpose.Launch, device);
+                if (launch == null) return Results.NoContent();
+            }
+        }
+        finally { stripe.Release(); }
 
         var profile = new Profile
         {
@@ -147,20 +183,41 @@ public class MinecraftHandler : IMinecraftHandler
             Signature = signature
         });
 
+        if (launch != null)
+        {
+            profile.Properties.Add(new ProfileProperties
+            {
+                Name = "andline_launch",
+                Value = launch,
+                Signature = await systemService.GetSignature(launch)
+            });
+        }
         return Results.Ok(profile);
     }
 
     public static async Task<IResult> Join(IGmlManager gmlManager, JoinRequest joinDto)
     {
-        bool validateUser =
-            await gmlManager.Users.ValidateUser(joinDto.SelectedProfile, joinDto.ServerId, joinDto.AccessToken);
-
-        if (!validateUser)
-        {
+        if (!Guid.TryParse(joinDto.SelectedProfile, out var uuid) || uuid == Guid.Empty
+            || string.IsNullOrWhiteSpace(joinDto.ServerId))
             return Results.Unauthorized();
+
+        // In online mode Minecraft sends the signed hexadecimal SHA-1
+        // server hash. The server must also enforce online-mode=true.
+        if (await gmlManager.Integrations.GetAuthType() == AuthType.Andline)
+        {
+            var hash = joinDto.ServerId.StartsWith('-') ? joinDto.ServerId[1..] : joinDto.ServerId;
+            if (hash.Length is < 1 or > 40 || !hash.All(char.IsAsciiHexDigitLower))
+                return Results.Unauthorized();
         }
 
-        return Results.NoContent();
+        var stripe = AuthIntegrationHandler.SessionLockForUuid(uuid);
+        await stripe.WaitAsync();
+        try
+        {
+            return await gmlManager.Users.ValidateUser(joinDto.SelectedProfile, joinDto.ServerId, joinDto.AccessToken)
+                ? Results.NoContent() : Results.Unauthorized();
+        }
+        finally { stripe.Release(); }
     }
 
     public static async Task<IResult> GetProfile(HttpContext context, IGmlManager gmlManager,

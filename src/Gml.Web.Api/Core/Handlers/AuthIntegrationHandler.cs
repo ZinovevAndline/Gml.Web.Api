@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Gml.Core.Helpers.User;
 using Gml.Models.Sessions;
 using Gml.Models.User;
 using MapsterMapper;
@@ -25,15 +26,7 @@ namespace Gml.Web.Api.Core.Handlers;
 
 public class AuthIntegrationHandler : IAuthIntegrationHandler
 {
-    // Fixed-size striped locks: no unbounded dictionary for untrusted logins.
-    private static readonly SemaphoreSlim[] SessionLocks = Enumerable.Range(0, 128)
-        .Select(_ => new SemaphoreSlim(1, 1)).ToArray();
-
-    internal static SemaphoreSlim SessionLockForUuid(Guid uuid)
-    {
-        var identity = uuid.ToString("N");
-        return SessionLocks[(StringComparer.Ordinal.GetHashCode(identity) & int.MaxValue) % SessionLocks.Length];
-    }
+    internal static SemaphoreSlim SessionLockForUuid(Guid uuid) => UserProcedures.SessionLock(uuid.ToString("N"));
 
     private static async Task<IResult?> HandleCommonAuthValidation(HttpContext context,
         IGmlManager gmlManager,
@@ -71,6 +64,8 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
         }
 
         await gmlManager.Profiles.CreateUserSessionAsync(null, player, host);
+        if (await gmlManager.Users.GetUserByAccessToken(player.AccessToken) is null)
+            return Results.Unauthorized();
 
         // player.TextureSkinUrl = (await gmlManager.Integrations.GetSkinServiceAsync())
         //     .Replace("{userName}", player.Name)
@@ -132,6 +127,7 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
                     HttpStatusCode.BadRequest));
             }
 
+            var started = DateTimeOffset.UtcNow;
             var authResult =
                 await authService.CheckAuth(authDto.Login, authDto.Password, authType, hwid, authDto.TwoFactorCode);
 
@@ -153,11 +149,15 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
             var identity = Guid.TryParse(authResult.Uuid, out var canonical)
                 ? canonical.ToString("N")
                 : (authResult.Login ?? authDto.Login).ToUpperInvariant();
-            var stripe = SessionLocks[(StringComparer.Ordinal.GetHashCode(identity) & int.MaxValue) % SessionLocks.Length];
+            var stripe = UserProcedures.SessionLock(identity);
             await stripe.WaitAsync(context.RequestAborted);
             IUser player;
             try
             {
+                // An in-flight check of the old password must not create a
+                // new device after keep-only or revoke-all committed.
+                if (BrowserLauncherAuthHandler.IsRevokedSince(canonical, started))
+                    return Results.Unauthorized();
                 player = await gmlManager.Users.GetAuthData(
                     authResult.Login ?? authDto.Login,
                     authDto.Password,
@@ -168,26 +168,18 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
                     hwid,
                     authResult.IsSlim);
 
-            // Register an individual, revocable launcher session instead of replacing
-            // the account's sole bearer token on each new sign-in.
-            if (player is not AuthUser launcherUser)
-                return Results.Unauthorized();
+                if (player is not AuthUser launcherUser || player.IsBanned)
+                    return Results.Unauthorized();
 
-            IssueLauncherJwt(accessTokenService, launcherUser, hwid,
-                userAgent, PublicLauncherIp(context.Connection.RemoteIpAddress),
-                context.Request.Headers["X-Andline-Device-Info"].ToString());
-
-            // Persist the authorization decision before fetching optional skins;
-            // skin providers may be unavailable and must not lose a live session.
+                IssueLauncherJwt(accessTokenService, launcherUser, hwid,
+                    userAgent, PublicLauncherIp(context.Connection.RemoteIpAddress),
+                    context.Request.Headers["X-Andline-Device-Info"].ToString());
                 await gmlManager.Users.UpdateUser(player);
-                // The optional texture update also writes the player JSON;
-                // keep it inside this lock or it could overwrite a new login.
-                return await HandleAuthenticatedUser(context, gmlManager, mapper, player, userAgent);
             }
-            finally
-            {
-                stripe.Release();
-            }
+            finally { stripe.Release(); }
+
+            // Texture persistence merges its fields under the same lock.
+            return await HandleAuthenticatedUser(context, gmlManager, mapper, player, userAgent);
         }
         catch (HttpRequestException exception)
         {
@@ -348,6 +340,7 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
         IMapper mapper, string username, string uuid, string hwid, string device, string? hardwareSummary, DateTimeOffset flowStartedAt)
     {
         if (!Guid.TryParse(uuid, out var identity)) return null;
+        IUser player;
         var stripe = SessionLockForUuid(identity);
         await stripe.WaitAsync(context.RequestAborted);
         try
@@ -355,7 +348,7 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
             if (BrowserLauncherAuthHandler.IsRevokedSince(identity, flowStartedAt))
                 return null;
             // GetAuthData creates or reconciles the canonical GML player record.
-            var player = await manager.Users.GetAuthData(
+            player = await manager.Users.GetAuthData(
                 username, string.Empty, device, context.Request.Protocol,
                 context.Connection.RemoteIpAddress, uuid, hwid, false);
             if (player is not AuthUser authUser || authUser.IsBanned
@@ -364,9 +357,9 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
             IssueLauncherJwt(tokens, authUser, hwid, device, PublicLauncherIp(context.Connection.RemoteIpAddress),
                 hardwareSummary);
             await manager.Users.UpdateUser(authUser);
-            return await HandleAuthenticatedUser(context, manager, mapper, authUser, device);
         }
         finally { stripe.Release(); }
+        return await HandleAuthenticatedUser(context, manager, mapper, player, device);
     }
 
     private static readonly HttpClient EconomyClient = new(new SocketsHttpHandler
@@ -428,10 +421,10 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
         }
     }
 
-    private static string HashToken(string token) =>
+    internal static string HashToken(string token) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 
-    private static async Task<AuthUser?> GetCurrentLauncherUser(
+    internal static async Task<AuthUser?> GetCurrentLauncherUser(
         HttpContext context, IGmlManager manager, IAccessTokenService tokens)
     {
         var authorization = context.Request.Headers.Authorization.ToString();
@@ -684,7 +677,7 @@ public class AuthIntegrationHandler : IAuthIntegrationHandler
         }
     }
 
-    private static async Task NotifyRevokedAsync(IHubContext<LauncherHub> hub, IEnumerable<string> hashes)
+    internal static async Task NotifyRevokedAsync(IHubContext<LauncherHub> hub, IEnumerable<string> hashes)
     {
         foreach (var hash in hashes.Where(h => !string.IsNullOrEmpty(h)).Distinct(StringComparer.OrdinalIgnoreCase))
         {
